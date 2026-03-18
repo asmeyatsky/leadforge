@@ -129,7 +129,7 @@ def _contact_to_row(contact: Contact) -> list[Any]:
         contact.seniority.value if hasattr(contact.seniority, "value") else str(contact.seniority),
         contact.department.value if hasattr(contact.department, "value") else str(contact.department),
         contact.source.value if hasattr(contact.source, "value") else str(contact.source),
-        float(contact.confidence_score),
+        contact.confidence_score.value if hasattr(contact.confidence_score, "value") else float(contact.confidence_score),
         contact.discovered_at.isoformat() if contact.discovered_at else "",
         contact.data_freshness_days,
     ]

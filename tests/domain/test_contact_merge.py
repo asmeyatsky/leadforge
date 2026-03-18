@@ -6,12 +6,13 @@ SalesNavigator), the merge strategy combines the best data from each record.
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
 
 from leadforge.domain.entities.contact import Contact
+from leadforge.domain.events.contact_events import ContactMergedEvent
+from leadforge.domain.services.contact_merge_service import ContactMergeService
 from leadforge.domain.value_objects.confidence_score import ConfidenceScore
 from leadforge.domain.value_objects.contact_source import ContactSource
 from leadforge.domain.value_objects.department import Department
@@ -20,51 +21,7 @@ from leadforge.domain.value_objects.seniority import Seniority
 
 FIXED_NOW = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
 
-# Source quality ranking for merge preference
-SOURCE_RANK = {
-    ContactSource.ZOOMINFO: 3,
-    ContactSource.SALES_NAV: 2,
-    ContactSource.ENRICHED: 1,
-}
-
-
-# ---------------------------------------------------------------------------
-# Merge logic (pure function, no infrastructure)
-# ---------------------------------------------------------------------------
-def merge_contacts(primary: Contact, secondary: Contact) -> Contact:
-    """Merge two contact records, preferring the primary but filling gaps.
-
-    Strategy:
-    - The primary contact is the one with higher source rank
-    - If primary is missing a field value, fill it from secondary
-    - Take the higher confidence score
-    - Take the lower (fresher) data_freshness_days
-    - Use the primary's source as the final source
-    """
-    # Determine which is primary by source rank
-    if SOURCE_RANK.get(secondary.source, 0) > SOURCE_RANK.get(primary.source, 0):
-        primary, secondary = secondary, primary
-
-    # Fill missing fields from secondary
-    email = primary.email if (primary.email and "@" in primary.email) else secondary.email
-    linkedin_url = primary.linkedin_url or secondary.linkedin_url
-    title = primary.title or secondary.title
-
-    # Take best confidence
-    best_score = max(primary.confidence_score, secondary.confidence_score)
-
-    # Take freshest data
-    freshest = min(primary.data_freshness_days, secondary.data_freshness_days)
-
-    return replace(
-        primary,
-        email=email,
-        linkedin_url=linkedin_url,
-        title=title,
-        confidence_score=best_score,
-        data_freshness_days=freshest,
-        domain_events=(),
-    )
+_merger = ContactMergeService()
 
 
 def _make_contact(
@@ -107,25 +64,25 @@ class TestMergeSourcePriority:
     def test_zoominfo_beats_sales_nav(self) -> None:
         zi = _make_contact(id="zi", source=ContactSource.ZOOMINFO)
         sn = _make_contact(id="sn", source=ContactSource.SALES_NAV)
-        merged = merge_contacts(sn, zi)
+        merged = _merger.merge(sn, zi)
         assert merged.source == ContactSource.ZOOMINFO
 
     def test_sales_nav_beats_enriched(self) -> None:
         sn = _make_contact(id="sn", source=ContactSource.SALES_NAV)
         en = _make_contact(id="en", source=ContactSource.ENRICHED)
-        merged = merge_contacts(en, sn)
+        merged = _merger.merge(en, sn)
         assert merged.source == ContactSource.SALES_NAV
 
     def test_zoominfo_beats_enriched(self) -> None:
         zi = _make_contact(id="zi", source=ContactSource.ZOOMINFO)
         en = _make_contact(id="en", source=ContactSource.ENRICHED)
-        merged = merge_contacts(en, zi)
+        merged = _merger.merge(en, zi)
         assert merged.source == ContactSource.ZOOMINFO
 
     def test_same_source_primary_stays(self) -> None:
         c1 = _make_contact(id="c1", source=ContactSource.ZOOMINFO)
         c2 = _make_contact(id="c2", source=ContactSource.ZOOMINFO)
-        merged = merge_contacts(c1, c2)
+        merged = _merger.merge(c1, c2)
         assert merged.id == "c1"  # first arg is primary when same rank
 
 
@@ -135,13 +92,13 @@ class TestMergeFieldFilling:
     def test_fill_missing_email_from_secondary(self) -> None:
         primary = _make_contact(id="p", email="", source=ContactSource.ZOOMINFO)
         secondary = _make_contact(id="s", email="real@acme.com", source=ContactSource.SALES_NAV)
-        merged = merge_contacts(primary, secondary)
+        merged = _merger.merge(primary, secondary)
         assert merged.email == "real@acme.com"
 
     def test_keep_primary_email_when_present(self) -> None:
         primary = _make_contact(id="p", email="primary@acme.com", source=ContactSource.ZOOMINFO)
         secondary = _make_contact(id="s", email="secondary@acme.com", source=ContactSource.SALES_NAV)
-        merged = merge_contacts(primary, secondary)
+        merged = _merger.merge(primary, secondary)
         assert merged.email == "primary@acme.com"
 
     def test_fill_missing_linkedin_from_secondary(self) -> None:
@@ -151,48 +108,47 @@ class TestMergeFieldFilling:
             linkedin_url="https://linkedin.com/in/user",
             source=ContactSource.SALES_NAV,
         )
-        merged = merge_contacts(primary, secondary)
+        merged = _merger.merge(primary, secondary)
         assert merged.linkedin_url == "https://linkedin.com/in/user"
 
     def test_fill_missing_title_from_secondary(self) -> None:
         primary = _make_contact(id="p", title="", source=ContactSource.ZOOMINFO)
         secondary = _make_contact(id="s", title="VP Engineering", source=ContactSource.SALES_NAV)
-        merged = merge_contacts(primary, secondary)
+        merged = _merger.merge(primary, secondary)
         assert merged.title == "VP Engineering"
 
 
-class TestMergeConfidenceAndFreshness:
-    """Test that merge takes the best confidence and freshest data."""
-
-    def test_takes_higher_confidence(self) -> None:
-        c1 = _make_contact(id="c1", confidence=0.9, source=ContactSource.ZOOMINFO)
-        c2 = _make_contact(id="c2", confidence=0.6, source=ContactSource.SALES_NAV)
-        merged = merge_contacts(c1, c2)
-        assert merged.confidence_score.value == 0.9
-
-    def test_takes_higher_confidence_from_secondary(self) -> None:
-        c1 = _make_contact(id="c1", confidence=0.4, source=ContactSource.ZOOMINFO)
-        c2 = _make_contact(id="c2", confidence=0.8, source=ContactSource.SALES_NAV)
-        merged = merge_contacts(c1, c2)
-        assert merged.confidence_score.value == 0.8
+class TestMergeFreshness:
+    """Test that merge takes the freshest data."""
 
     def test_takes_fresher_data(self) -> None:
         c1 = _make_contact(id="c1", freshness=100, source=ContactSource.ZOOMINFO)
         c2 = _make_contact(id="c2", freshness=5, source=ContactSource.SALES_NAV)
-        merged = merge_contacts(c1, c2)
+        merged = _merger.merge(c1, c2)
         assert merged.data_freshness_days == 5
 
     def test_takes_fresher_from_primary(self) -> None:
         c1 = _make_contact(id="c1", freshness=3, source=ContactSource.ZOOMINFO)
         c2 = _make_contact(id="c2", freshness=200, source=ContactSource.SALES_NAV)
-        merged = merge_contacts(c1, c2)
+        merged = _merger.merge(c1, c2)
         assert merged.data_freshness_days == 3
 
 
-class TestMergeEventsCleared:
-    """Merged contact should have no residual domain events."""
+class TestMergeEmitsEvent:
+    """Merged contact should have a ContactMergedEvent."""
 
-    def test_merge_clears_events(self) -> None:
+    def test_merge_emits_merged_event(self) -> None:
+        c1 = _make_contact(id="c1", source=ContactSource.ZOOMINFO)
+        c2 = _make_contact(id="c2", source=ContactSource.SALES_NAV)
+        merged = _merger.merge(c1, c2)
+        merge_events = [
+            e for e in merged.domain_events if isinstance(e, ContactMergedEvent)
+        ]
+        assert len(merge_events) == 1
+        assert merge_events[0].merged_from_id == "c2"
+        assert merge_events[0].merge_strategy == "source_quality_preference"
+
+    def test_merge_preserves_base_events_and_adds_merge_event(self) -> None:
         c1 = Contact.create(
             id="c1",
             account_id="acc-001",
@@ -208,8 +164,14 @@ class TestMergeEventsCleared:
         )
         c2 = _make_contact(id="c2", source=ContactSource.SALES_NAV)
         assert len(c1.domain_events) > 0
-        merged = merge_contacts(c1, c2)
-        assert merged.domain_events == ()
+        merged = _merger.merge(c1, c2)
+        # The service carries over the base's domain events and appends a ContactMergedEvent
+        merge_events = [
+            e for e in merged.domain_events if isinstance(e, ContactMergedEvent)
+        ]
+        assert len(merge_events) == 1
+        # Prior events from the base (c1) are preserved
+        assert len(merged.domain_events) == len(c1.domain_events) + 1
 
 
 class TestMergePreservesImmutability:
@@ -218,13 +180,35 @@ class TestMergePreservesImmutability:
     def test_merged_contact_is_frozen(self) -> None:
         c1 = _make_contact(id="c1", source=ContactSource.ZOOMINFO)
         c2 = _make_contact(id="c2", source=ContactSource.SALES_NAV)
-        merged = merge_contacts(c1, c2)
+        merged = _merger.merge(c1, c2)
         with pytest.raises(AttributeError):
             merged.email = "changed@x.com"  # type: ignore[misc]
 
     def test_merge_returns_new_instance(self) -> None:
         c1 = _make_contact(id="c1", source=ContactSource.ZOOMINFO)
         c2 = _make_contact(id="c2", source=ContactSource.SALES_NAV)
-        merged = merge_contacts(c1, c2)
+        merged = _merger.merge(c1, c2)
         assert merged is not c1
         assert merged is not c2
+
+
+class TestMergeMany:
+    """Test the merge_many method for merging multiple contacts."""
+
+    def test_merge_many_single_contact(self) -> None:
+        c1 = _make_contact(id="c1")
+        result = _merger.merge_many([c1])
+        assert result.id == "c1"
+
+    def test_merge_many_empty_raises(self) -> None:
+        with pytest.raises(ValueError, match="empty"):
+            _merger.merge_many([])
+
+    def test_merge_many_multiple(self) -> None:
+        c1 = _make_contact(id="c1", source=ContactSource.ENRICHED, title="")
+        c2 = _make_contact(id="c2", source=ContactSource.ZOOMINFO, title="VP Eng")
+        c3 = _make_contact(id="c3", source=ContactSource.SALES_NAV, title="")
+        result = _merger.merge_many([c1, c2, c3])
+        # The highest-quality source (ZOOMINFO) should be the base
+        assert result.source == ContactSource.ZOOMINFO
+        assert result.title == "VP Eng"

@@ -52,6 +52,9 @@ class ConfidenceScore:
         """Return the score as a percentage (0-100)."""
         return round(self.value * 100.0, 2)
 
+    def __float__(self) -> float:
+        return self.value
+
     def __str__(self) -> str:
         return f"{self.value:.2f}"
 

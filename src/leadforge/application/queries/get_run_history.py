@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
+from leadforge.domain.entities.campaign import CampaignStatus
 from leadforge.domain.ports.campaign_repository_port import CampaignRepositoryPort
 from leadforge.domain.ports.event_bus_port import EventBusPort
 
@@ -87,7 +88,7 @@ class GetRunHistoryQuery:
                 status=campaign.status,
                 started_at=campaign.created_at,
                 completed_at=(
-                    campaign.created_at if campaign.status == "COMPLETED" else None
+                    campaign.created_at if campaign.status == CampaignStatus.COMPLETED else None
                 ),
             )
             summaries.append(summary)

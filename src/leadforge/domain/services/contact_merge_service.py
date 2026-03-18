@@ -135,6 +135,22 @@ class ContactMergeService:
 
         return result
 
+    def merge_all(self, contacts: list[Contact]) -> list[Contact]:
+        """
+        Return the contact list as-is after upstream deduplication.
+
+        This is a convenience method for pipeline integration: the
+        DeduplicationService has already grouped and resolved duplicates,
+        so this step simply passes the surviving contacts through.
+
+        Args:
+            contacts: Already-deduplicated list of contacts.
+
+        Returns:
+            The same list of contacts (identity operation).
+        """
+        return list(contacts)
+
     @staticmethod
     def _pick_email(base: Contact, supplement: Contact) -> str:
         """Pick the best email: prefer verified email from higher-quality source."""

@@ -56,6 +56,14 @@ class ConfidenceScoringService:
     All scoring logic is encapsulated here, using only domain value objects.
     """
 
+    def score(
+        self,
+        contact: Contact,
+        target_seniority: frozenset[Seniority] | None = None,
+    ) -> Contact:
+        """Alias for ``score_contact`` used by the DiscoveryPipeline."""
+        return self.score_contact(contact, target_seniority)
+
     def score_contact(
         self,
         contact: Contact,

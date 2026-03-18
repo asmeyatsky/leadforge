@@ -13,68 +13,77 @@ and edge cases.
 from __future__ import annotations
 
 import pytest
+from datetime import UTC, datetime
 
+from leadforge.domain.entities.contact import Contact
+from leadforge.domain.services.confidence_scoring_service import ConfidenceScoringService
 from leadforge.domain.value_objects.confidence_score import ConfidenceScore
 from leadforge.domain.value_objects.contact_source import ContactSource
+from leadforge.domain.value_objects.department import Department
 from leadforge.domain.value_objects.seniority import Seniority
 
-# ---------------------------------------------------------------------------
-# Scoring weights (mirroring the spec)
-# ---------------------------------------------------------------------------
+
+FIXED_NOW = datetime(2026, 3, 1, 12, 0, 0, tzinfo=UTC)
+
+# Scoring weights (mirroring the service internals for expected-value computation)
 WEIGHT_SENIORITY = 0.35
 WEIGHT_FRESHNESS = 0.25
 WEIGHT_EMAIL = 0.25
 WEIGHT_SOURCE = 0.15
 
-# Source quality scores
+# Source quality scores (mirroring the service)
 SOURCE_QUALITY = {
     ContactSource.ZOOMINFO: 1.0,
     ContactSource.SALES_NAV: 0.7,
     ContactSource.ENRICHED: 0.4,
 }
 
+# Instantiate the service under test
+_scorer = ConfidenceScoringService()
 
-# ---------------------------------------------------------------------------
-# Scoring helper (pure function, no infrastructure)
-# ---------------------------------------------------------------------------
-def compute_confidence(
+
+def _make_contact(
     *,
-    seniority: Seniority,
-    target_seniority: Seniority | None,
-    data_freshness_days: int,
-    has_verified_email: bool,
-    source: ContactSource,
-) -> ConfidenceScore:
-    """Compute the confidence score for a contact based on 4 factors."""
-    # Seniority alignment
-    if target_seniority is not None and seniority == target_seniority:
-        seniority_score = 1.0
-    elif target_seniority is None:
-        seniority_score = 1.0
-    else:
-        seniority_score = 0.0
-
-    # Data freshness: < 90 days = full, linear decay to 365
-    if data_freshness_days < 90:
-        freshness_score = 1.0
-    elif data_freshness_days >= 365:
-        freshness_score = 0.0
-    else:
-        freshness_score = 1.0 - (data_freshness_days - 90) / (365 - 90)
-
-    # Email availability
-    email_score = 1.0 if has_verified_email else 0.0
-
-    # Source quality
-    source_score = SOURCE_QUALITY[source]
-
-    raw = (
-        WEIGHT_SENIORITY * seniority_score
-        + WEIGHT_FRESHNESS * freshness_score
-        + WEIGHT_EMAIL * email_score
-        + WEIGHT_SOURCE * source_score
+    seniority: Seniority = Seniority.VP,
+    data_freshness_days: int = 0,
+    has_email: bool = True,
+    source: ContactSource = ContactSource.ZOOMINFO,
+) -> Contact:
+    """Build a minimal Contact for scoring tests."""
+    return Contact(
+        id="con-score",
+        account_id="acc-001",
+        first_name="Test",
+        last_name="User",
+        email="test@acme.com" if has_email else "",
+        linkedin_url="",
+        title="Engineer",
+        seniority=seniority,
+        department=Department.ENGINEERING,
+        source=source,
+        confidence_score=ConfidenceScore(0.0),
+        discovered_at=FIXED_NOW,
+        data_freshness_days=data_freshness_days,
     )
-    return ConfidenceScore(round(raw, 4))
+
+
+def _score_value(
+    *,
+    seniority: Seniority = Seniority.VP,
+    target_seniority: frozenset[Seniority] | None = None,
+    data_freshness_days: int = 0,
+    has_email: bool = True,
+    source: ContactSource = ContactSource.ZOOMINFO,
+) -> float:
+    """Run the scoring service and return just the resulting score value."""
+    contact = _make_contact(
+        seniority=seniority,
+        data_freshness_days=data_freshness_days,
+        has_email=has_email,
+        source=source,
+    )
+    scored = _scorer.score_contact(contact, target_seniority)
+    return scored.confidence_score.value
 
 
 # ===================================================================
@@ -139,80 +148,79 @@ class TestSeniorityAlignment:
     """Test the seniority alignment scoring factor (35% weight)."""
 
     def test_exact_match_full_score(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=0,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
         # All factors maxed: 0.35 + 0.25 + 0.25 + 0.15 = 1.0
-        assert score.value == 1.0
+        assert value == 1.0
 
     def test_mismatch_zero_seniority_score(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.IC,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=0,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
         # Seniority=0, rest maxed: 0 + 0.25 + 0.25 + 0.15 = 0.65
-        assert score.value == 0.65
+        assert value == 0.65
 
     def test_no_target_seniority_full_score(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.IC,
             target_seniority=None,
             data_freshness_days=0,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
-        assert score.value == 1.0
+        assert value == 1.0
 
 
 class TestDataFreshness:
     """Test the data freshness scoring factor (25% weight)."""
 
     def test_fresh_data_full_score(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=0,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
-        assert score.value == 1.0
+        assert value == 1.0
 
     def test_89_days_still_full(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=89,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
-        assert score.value == 1.0
+        assert value == 1.0
 
     def test_90_days_boundary_full(self) -> None:
-        # data_freshness_days < 90 means full; 90 starts decay
-        score = compute_confidence(
+        # The service uses data_freshness_days <= 90 for full score
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=90,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
-        # At exactly 90: (90-90)/(365-90) = 0 -> freshness = 1.0
-        assert score.value == 1.0
+        assert value == 1.0
 
     def test_midpoint_decay(self) -> None:
-        # At 227.5 days: (227.5-90)/275 = 137.5/275 = 0.5 -> freshness = 0.5
-        score = compute_confidence(
+        # At 228 days: (228-90)/275 -> freshness decays
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=228,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
         expected_freshness = 1.0 - (228 - 90) / (365 - 90)
@@ -223,122 +231,122 @@ class TestDataFreshness:
             + WEIGHT_SOURCE * 1.0,
             4,
         )
-        assert score.value == expected
+        assert value == expected
 
     def test_365_days_zero_freshness(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=365,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
         expected = round(0.35 + 0.0 + 0.25 + 0.15, 4)
-        assert score.value == expected
+        assert value == expected
 
     def test_beyond_365_zero_freshness(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=1000,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
         expected = round(0.35 + 0.0 + 0.25 + 0.15, 4)
-        assert score.value == expected
+        assert value == expected
 
 
 class TestEmailAvailability:
     """Test the email availability scoring factor (25% weight)."""
 
     def test_verified_email_full_score(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=0,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
-        assert score.value == 1.0
+        assert value == 1.0
 
     def test_no_email_zero_email_score(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=0,
-            has_verified_email=False,
+            has_email=False,
             source=ContactSource.ZOOMINFO,
         )
         expected = round(0.35 + 0.25 + 0.0 + 0.15, 4)
-        assert score.value == expected
+        assert value == expected
 
 
 class TestSourceQuality:
     """Test the source quality scoring factor (15% weight)."""
 
     def test_zoominfo_full_quality(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=0,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
-        assert score.value == 1.0
+        assert value == 1.0
 
     def test_sales_nav_quality(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=0,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.SALES_NAV,
         )
         expected = round(0.35 + 0.25 + 0.25 + 0.15 * 0.7, 4)
-        assert score.value == expected
+        assert value == expected
 
     def test_enriched_quality(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=0,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ENRICHED,
         )
         expected = round(0.35 + 0.25 + 0.25 + 0.15 * 0.4, 4)
-        assert score.value == expected
+        assert value == expected
 
 
 class TestCombinedScoring:
     """Test combined scoring with multiple factors degraded."""
 
     def test_worst_case_all_factors_zero(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.IC,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=365,
-            has_verified_email=False,
+            has_email=False,
             source=ContactSource.ENRICHED,
         )
         expected = round(0.0 + 0.0 + 0.0 + 0.15 * 0.4, 4)
-        assert score.value == expected
+        assert value == expected
 
     def test_best_case_all_factors_max(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.C_SUITE,
-            target_seniority=Seniority.C_SUITE,
+            target_seniority=frozenset({Seniority.C_SUITE}),
             data_freshness_days=0,
-            has_verified_email=True,
+            has_email=True,
             source=ContactSource.ZOOMINFO,
         )
-        assert score.value == 1.0
+        assert value == 1.0
 
     def test_mixed_factors(self) -> None:
-        score = compute_confidence(
+        value = _score_value(
             seniority=Seniority.VP,
-            target_seniority=Seniority.VP,
+            target_seniority=frozenset({Seniority.VP}),
             data_freshness_days=200,
-            has_verified_email=False,
+            has_email=False,
             source=ContactSource.SALES_NAV,
         )
         freshness = 1.0 - (200 - 90) / (365 - 90)
@@ -349,4 +357,23 @@ class TestCombinedScoring:
             + 0.15 * 0.7,
             4,
         )
-        assert score.value == expected
+        assert value == expected
+
+
+class TestScoringServiceMethods:
+    """Test additional methods on ConfidenceScoringService."""
+
+    def test_score_contact_returns_new_contact(self) -> None:
+        contact = _make_contact()
+        scored = _scorer.score_contact(contact)
+        assert scored is not contact
+        assert scored.confidence_score.value > 0.0
+
+    def test_score_contacts_batch(self) -> None:
+        contacts = [
+            _make_contact(seniority=Seniority.VP),
+            _make_contact(seniority=Seniority.IC),
+        ]
+        scored = _scorer.score_contacts(contacts, frozenset({Seniority.VP}))
+        assert len(scored) == 2
+        assert scored[0].confidence_score.value > scored[1].confidence_score.value
